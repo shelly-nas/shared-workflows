@@ -10,6 +10,12 @@
 # anonymous volumes and dangling build cache. With acc_directory set, the app's
 # acceptance stack is torn down as well, but only once the commit running on
 # acc is part of what was just deployed to production.
+#
+# With version (from release-version.yml) the .env gets APP_VERSION=<version>;
+# without it APP_VERSION is the image tag (the commit). With release true the
+# deployed commit is tagged vX.Y.Z and gets a GitHub release with generated
+# notes, only after the deploy succeeded. That needs `contents: write` in the
+# calling workflow.
 
 name: Deploy to production
 
@@ -64,6 +70,16 @@ on:
         required: false
         type: string
         default: ''
+      version:
+        description: 'Version of this deploy (from release-version.yml); written to .env as APP_VERSION, else the image tag is'
+        required: false
+        type: string
+        default: ''
+      release:
+        description: 'Tag the deployed commit v<version> and create a GitHub release once the deploy succeeded'
+        required: false
+        type: boolean
+        default: false
       persistent_volumes:
         description: 'External Docker volumes the compose file uses for persistent data (space-separated names); created when missing, never removed'
         required: false
@@ -116,6 +132,7 @@ jobs:
           cat > .env << 'EOF'
           REGISTRY=${{ env.REGISTRY }}
           IMAGE_TAG=${{ steps.set-tag.outputs.IMAGE_TAG }}
+          APP_VERSION=${{ inputs.version || steps.set-tag.outputs.IMAGE_TAG }}
           ${{ secrets.env_file_content }}
           EOF
 
@@ -257,6 +274,24 @@ jobs:
           docker volume ls -q --filter dangling=true | grep -E '^[0-9a-f]{64}$' | xargs -r docker volume rm || true
           docker builder prune -f || true
           docker system df || true
+
+  # A new release: tag the deployed commit and publish a GitHub release whose
+  # notes list the merged pull requests since the previous one. Runs only after
+  # a successful deploy, so a failed deploy never leaves a release behind.
+  # No permissions block (see acc-check): the caller grants contents: write.
+  release:
+    name: Tag release v${{ inputs.version }}
+    needs: deploy
+    if: inputs.release && inputs.version != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create the tag and the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          gh release create "v$VERSION" --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" --title "v$VERSION" --generate-notes
 
   # Runs on GitHub's runner for git history and the gh CLI. The change is in
   # production when the acc commit itself is in the deployed history (merge

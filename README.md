@@ -8,6 +8,7 @@ runners.
 | Workflow | What it does |
 | -------- | ------------ |
 | [`build-push-image.yml`](.github/workflows/build-push-image.yml) | Builds **one** image from a directory's `Dockerfile` and pushes it to the registry |
+| [`release-version.yml`](.github/workflows/release-version.yml) | Works out the version of a production deploy (`1.5.0`) from the Conventional Commits since the last release tag |
 | [`deploy-production.yml`](.github/workflows/deploy-production.yml) | Copies a compose file and a `.env` to a directory on the NAS, pulls the images and starts the stack |
 | [`deploy-acceptance.yml`](.github/workflows/deploy-acceptance.yml) | Deploys a branch to the app's acceptance stack, with a fresh database of schema, seed and demo data |
 | [`teardown-acceptance.yml`](.github/workflows/teardown-acceptance.yml) | Removes the acceptance stack when the pull request on it is merged or closed |
@@ -95,6 +96,8 @@ log out.
 | `prune_age` | no | *(empty)* | Only prune images older than this, e.g. `168h`. Empty prunes every unused image |
 | `acc_directory` | no | *(empty)* | The app's acc directory (`/volume1/docker/<app>-acc`). When set, acc is torn down once its change is in production; see below. The fallback for [`teardown-acceptance.yml`](#teardown-acceptanceyml) |
 | `persistent_volumes` | no | *(empty)* | External Docker volumes the compose file uses for data, space-separated (`my-app-db-data`). Created when missing, **never removed**; see [Persistent data](#persistent-data) |
+| `version` | no | *(empty)* | Version of this deploy, from [`release-version.yml`](#release-versionyml). Written to `.env` as `APP_VERSION`; without it `APP_VERSION` is the `image_tag` |
+| `release` | no | `false` | Tag the deployed commit `v<version>` and create a GitHub release with generated notes, after a successful deploy. Needs `contents: write` in the caller |
 
 | Secret | Required | Description |
 | ------ | -------- | ----------- |
@@ -105,7 +108,7 @@ log out.
 Steps:
 
 1. Copy the compose file to `deploy_directory/docker-compose.yaml`.
-2. Write `.env` with `REGISTRY`, `IMAGE_TAG` and `env_file_content`.
+2. Write `.env` with `REGISTRY`, `IMAGE_TAG`, `APP_VERSION` and `env_file_content`.
 3. Create each of `persistent_volumes` that does not exist yet.
 4. Log in, `docker compose down --remove-orphans`, `docker compose pull`,
    `docker compose up -d --remove-orphans`.
@@ -117,6 +120,8 @@ Steps:
 6. Log out and **delete the `.env`**.
 7. Run the [cleanup](#cleanup), also when the deploy failed.
 8. With `acc_directory` set: tear down acc if its change is now in production.
+9. With `release` and a `version`: create the tag `v<version>` on the deployed
+   commit and a GitHub release whose notes list the merged pull requests.
 
 `--remove-orphans` removes containers of services that are no longer in the
 compose file, such as the single app container of an older layout. Without it
@@ -158,6 +163,69 @@ Things to know:
   socket only.
 - Only the compose file and the `.env` reach the NAS. Anything else a container
   needs (schema, config) must be baked into its image.
+
+## `release-version.yml`
+
+Every deploy of `main` is a release. There is no release pull request: the
+version follows from the [Conventional Commits](https://www.conventionalcommits.org/)
+since the last tag `vX.Y.Z` (for a squash merge, the pull request title):
+
+| Since the last release | Example |
+| ---------------------- | ------- |
+| a breaking change (`feat!:`, `fix(api)!:` or a `BREAKING CHANGE:` line) | `1.4.2` → `2.0.0` |
+| a `feat:` | `1.4.2` → `1.5.0` |
+| anything else (`fix:`, `chore:`, `docs:`, ...) | `1.4.2` → `1.4.3` |
+
+| Input | Required | Default | Description |
+| ----- | -------- | ------- | ----------- |
+| `version` | no | *(empty)* | Exact version, `X.Y.Z`, higher than the last release. For the first release (`1.0.0`) or a deliberate jump |
+
+| Output | Description |
+| ------ | ----------- |
+| `version` | The version of this deploy; empty before the first release |
+| `release` | `'true'` when this deploy is a new release |
+
+- **No release tag yet:** no version; the app keeps reporting its commit. The
+  first release is a deliberate step: *Run workflow* with version `1.0.0`.
+- **The commit already has a release tag** (a redeploy, or a rollback to a
+  tag): that version again, no new release.
+- **Another ref than `main`** (a rollback to a branch): the last release plus
+  the commit, `1.4.2+abc1234`, no new release.
+
+Nothing is tagged here: [`deploy-production.yml`](#deploy-productionyml)
+tags the commit only after the deploy succeeded.
+
+```yaml
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release this exact version (X.Y.Z), e.g. 1.0.0 for the first release'
+        required: false
+
+permissions:
+  contents: write   # the release tag
+  pull-requests: read
+
+jobs:
+  version:
+    uses: shelly-nas/shared-workflows/.github/workflows/release-version.yml@main
+    with:
+      version: ${{ inputs.version }}
+
+  deploy:
+    needs: [version, build-server]
+    uses: shelly-nas/shared-workflows/.github/workflows/deploy-production.yml@main
+    with:
+      # ... as in the quick start, plus:
+      version: ${{ needs.version.outputs.version }}
+      release: ${{ needs.version.outputs.release == 'true' }}
+```
+
+In the compose file, give the server `APP_VERSION: ${APP_VERSION:-${IMAGE_TAG}}`,
+so `GET /api/health` reports the version (and acc, which has no version, its commit).
 
 ## `deploy-acceptance.yml`
 

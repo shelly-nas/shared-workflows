@@ -1,0 +1,105 @@
+# Reusable Release Version Workflow
+# Works out the version number of a production deploy from the Conventional
+# Commits since the last release tag (vX.Y.Z), without a release pull request:
+#
+#   a breaking change (type!: or BREAKING CHANGE) -> next major  1.4.2 -> 2.0.0
+#   feat:                                         -> next minor  1.4.2 -> 1.5.0
+#   anything else (fix:, chore:, docs:, ...)      -> next patch  1.4.2 -> 1.4.3
+#
+# Every deploy of main is a release, so even a chore gets its own number.
+# Nothing is tagged here: deploy-production.yml tags the commit (and creates the
+# GitHub release) only after the deploy succeeded, so a failed deploy leaves no
+# release behind.
+#
+# - No release tag yet: no version; the app reports its commit. The first
+#   release is a deliberate step: "Run workflow" with version 1.0.0.
+# - The commit already has a release tag (redeploy, rollback to a tag): that
+#   version again, no new release.
+# - Another ref than main (rollback to a branch): last release + commit, e.g.
+#   1.4.2+abc1234, no new release.
+
+name: Release version
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: 'Exact version for this release (X.Y.Z), e.g. 1.0.0 for the first one; empty to work it out from the commits'
+        required: false
+        type: string
+        default: ''
+    outputs:
+      version:
+        description: 'Version of this deploy (e.g. 1.5.0); empty before the first release'
+        value: ${{ jobs.version.outputs.version }}
+      release:
+        description: "'true' when this deploy is a new release that deploy-production.yml should tag"
+        value: ${{ jobs.version.outputs.release }}
+
+jobs:
+  version:
+    name: Work out the version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release: ${{ steps.version.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Work out the version
+        id: version
+        env:
+          EXPLICIT: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          semver='^[0-9]+\.[0-9]+\.[0-9]+$'
+          pattern='v[0-9]*.[0-9]*.[0-9]*'
+          latest=$(git tag --list "$pattern" --merged HEAD --sort=-v:refname | grep -E "^v${semver#^}" | head -1 || true)
+          here=$(git tag --list "$pattern" --points-at HEAD --sort=-v:refname | grep -E "^v${semver#^}" | head -1 || true)
+          explicit="${EXPLICIT#v}"
+          version=""
+          release=false
+
+          if [ -n "$explicit" ]; then
+            if ! [[ "$explicit" =~ $semver ]]; then
+              echo "::error::Version '$EXPLICIT' is not X.Y.Z"; exit 1
+            fi
+            if [ -n "$here" ]; then
+              echo "::error::This commit is already released as $here"; exit 1
+            fi
+            if git rev-parse -q --verify "refs/tags/v$explicit" >/dev/null; then
+              echo "::error::Tag v$explicit already exists"; exit 1
+            fi
+            if [ -n "$latest" ] && [ "$(printf '%s\n%s\n' "${latest#v}" "$explicit" | sort -V | tail -1)" != "$explicit" ]; then
+              echo "::error::Version $explicit is not higher than the last release $latest"; exit 1
+            fi
+            version="$explicit"; release=true
+          elif [ -n "$here" ]; then
+            version="${here#v}"
+            echo "Commit already released as $here; deploying that version again."
+          elif [ -z "$latest" ]; then
+            echo "::notice::No release yet, so the app reports its commit. Start the first release with Run workflow and version 1.0.0."
+          elif [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            version="${latest#v}+$(git rev-parse --short=7 HEAD)"
+            echo "Deploying $GITHUB_REF, not main: version $version, no new release."
+          else
+            subjects=$(git log --format=%s "$latest..HEAD")
+            bodies=$(git log --format=%b "$latest..HEAD")
+            IFS=. read -r major minor patch <<< "${latest#v}"
+            if grep -qE '^[a-z]+(\([^)]*\))?!:' <<< "$subjects" || grep -qE '^BREAKING[ -]CHANGE:' <<< "$bodies"; then
+              version="$((major + 1)).0.0"
+            elif grep -qE '^feat(\([^)]*\))?:' <<< "$subjects"; then
+              version="$major.$((minor + 1)).0"
+            else
+              version="$major.$minor.$((patch + 1))"
+            fi
+            release=true
+            echo "Since $latest:"; sed 's/^/  /' <<< "$subjects"
+          fi
+
+          echo "Version: ${version:-none (the commit)}, new release: $release"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
