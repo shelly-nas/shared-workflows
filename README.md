@@ -10,11 +10,9 @@ runners.
 | [`build-push-image.yml`](.github/workflows/build-push-image.yml) | Builds **one** image from a directory's `Dockerfile` and pushes it to the registry |
 | [`release-version.yml`](.github/workflows/release-version.yml) | Works out the version of a production deploy (`1.5.0`) from the Conventional Commits since the last release tag |
 | [`deploy-production.yml`](.github/workflows/deploy-production.yml) | Copies a compose file and a `.env` to a directory on the NAS, pulls the images and starts the stack |
-| [`deploy-acceptance.yml`](.github/workflows/deploy-acceptance.yml) | Deploys a branch to the app's acceptance stack, with a fresh database of schema, seed and demo data |
-| [`teardown-acceptance.yml`](.github/workflows/teardown-acceptance.yml) | Removes the acceptance stack when the pull request on it is merged or closed |
 | [`ci-node-postgres.yml`](.github/workflows/ci-node-postgres.yml) | CI for an app with a Node server: typecheck, tests with an optional coverage minimum, and the schema, seed and migration checks against Postgres |
 
-Every deploy, acc and production, ends by removing what the NAS no longer
+Every production deploy ends by removing what the NAS no longer
 uses: images no container references, dangling anonymous volumes and dangling
 build cache. See [Cleanup](#cleanup).
 
@@ -48,7 +46,6 @@ jobs:
       compose_file: docker-compose.prod.yml
       image_tag: ${{ github.sha }}
       persistent_volumes: my-app-db-data
-      acc_directory: /volume1/docker/my-app-acc
     secrets:
       registry_username: ${{ vars.REGISTRY_USERNAME }}
       registry_password: ${{ secrets.REGISTRY_PASSWORD }}
@@ -57,8 +54,8 @@ jobs:
         DB_PASSWORD=${{ secrets.DB_PASSWORD }}
 ```
 
-In practice these jobs run on every push to `main`: a pull request is reviewed
-on acc, and merging it deploys it to production. The `release-deploy` skill in
+In practice these jobs run on every push to `main`: every push to `main` goes
+straight to production. There is no acceptance environment. The `release-deploy` skill in
 shelly-fundamentals has the complete `deploy.yml`.
 
 ## `build-push-image.yml`
@@ -94,7 +91,6 @@ log out.
 | `health_check_timeout` | no | `180` | Seconds to wait at most for containers with a `healthcheck` to report healthy |
 | `prune_images` | no | `true` | Run the [cleanup](#cleanup) after the deploy |
 | `prune_age` | no | *(empty)* | Only prune images older than this, e.g. `168h`. Empty prunes every unused image |
-| `acc_directory` | no | *(empty)* | The app's acc directory (`/volume1/docker/<app>-acc`). When set, acc is torn down once its change is in production; see below. The fallback for [`teardown-acceptance.yml`](#teardown-acceptanceyml) |
 | `persistent_volumes` | no | *(empty)* | External Docker volumes the compose file uses for data, space-separated (`my-app-db-data`). Created when missing, **never removed**; see [Persistent data](#persistent-data) |
 | `version` | no | *(empty)* | Version of this deploy, from [`release-version.yml`](#release-versionyml). Written to `.env` as `APP_VERSION`; without it `APP_VERSION` is the `image_tag` |
 | `release` | no | `false` | Tag the deployed commit `v<version>` and create a GitHub release with generated notes, after a successful deploy. Needs `contents: write` in the caller |
@@ -119,30 +115,13 @@ Steps:
    healthy (with the last 100 log lines of each service on failure).
 6. Log out and **delete the `.env`**.
 7. Run the [cleanup](#cleanup), also when the deploy failed.
-8. With `acc_directory` set: tear down acc if its change is now in production.
-9. With `release` and a `version`: create the tag `v<version>` on the deployed
+8. With `release` and a `version`: create the tag `v<version>` on the deployed
    commit and a GitHub release whose notes list the merged pull requests.
 
 `--remove-orphans` removes containers of services that are no longer in the
 compose file, such as the single app container of an older layout. Without it
 they keep running next to the new stack, and their Traefik labels can claim the
 same router names.
-
-**Tearing down acc.** Acc images are tagged `acc-<commit>`, so the running acc
-containers tell which commit is on acc. It is read from the image each
-container was created from, which survives the tag being removed later. A job
-on `ubuntu-latest` then decides whether that change is in production: either the commit itself is in the
-deployed history (merge commit), or a merged pull request containing it is
-(squash or rebase merge, looked up with the GitHub API). Only then are the acc
-containers, networks, compose volumes and the whole `acc_directory` removed,
-followed by another cleanup. A pull request that is still under review stays
-on acc, and so does acc when no acc containers exist or the lookup fails. The
-directory must be absolute and end in `-acc`; anything else is refused. The
-next acc deploy recreates it.
-
-Normally acc is already gone by then: [`teardown-acceptance.yml`](#teardown-acceptanceyml)
-removes it as soon as its pull request closes. This teardown catches what that
-misses, such as a branch put on acc by hand.
 
 Things to know:
 
@@ -225,110 +204,7 @@ jobs:
 ```
 
 In the compose file, give the server `APP_VERSION: ${APP_VERSION:-${IMAGE_TAG}}`,
-so `GET /api/health` reports the version (and acc, which has no version, its commit).
-
-## `deploy-acceptance.yml`
-
-Deploys a branch (normally an open pull request) to the app's **acceptance**
-stack: `<subdomain>-acc.shelly-nas.nl`, in its own directory with its own
-containers and database. There is one acc per app; the last deploy wins.
-Production is not touched.
-
-| Input | Required | Default | Description |
-| ----- | -------- | ------- | ----------- |
-| `registry` | yes | | Registry host; also written to `.env` as `REGISTRY` |
-| `deploy_directory` | yes | | Acc directory on the NAS. **Must end in `-acc`**, by convention `/volume1/docker/<app>-acc`; anything else is refused |
-| `compose_file` | no | `docker-compose.acc.yml` | Acc compose file in the repo; copied as `docker-compose.yaml` |
-| `image_tag` | yes | | Written to `.env` as `IMAGE_TAG` |
-| `db_service` | no | `db` | Database service name in the acc compose file |
-| `demo_seed_file` | no | `database/seed-demo.sql` | SQL loaded after the schema; empty to skip |
-| `runner` | no | `shelly` | Runner label |
-| `health_check_delay` | no | `15` | Seconds every container must stay running, healthy and without a restart before the deploy counts as done |
-| `health_check_timeout` | no | `180` | Seconds to wait at most for containers with a `healthcheck` to report healthy |
-| `prune_images` | no | `true` | Run the [cleanup](#cleanup) after the deploy |
-| `prune_age` | no | *(empty)* | Only prune images older than this. Empty prunes every unused image |
-
-Secrets are the same as for `deploy-production.yml`.
-
-Steps:
-
-1. Refuse a `deploy_directory` that does not end in `-acc`.
-2. Copy the compose file, write the `.env`, log in, pull, `docker compose down`.
-3. **Empty the acc data directory** and start only the database. Its image runs
-   `init.sql` and `seed.sql` on the empty directory.
-4. Wait until Postgres answers over TCP (it only does once the init scripts are
-   done), then load `demo_seed_file` from the checked-out branch.
-5. Start the rest of the stack; the server applies its pending migrations.
-6. Check the containers like `deploy-production.yml` (running, healthy, no restart), log out and delete the `.env`.
-7. Run the [cleanup](#cleanup), which removes the previous `acc-<commit>` images.
-
-Because the database is rebuilt on every deploy, data entered on acc does not
-survive the next deploy.
-
-```yaml
-on:
-  pull_request:
-    branches: [main]
-    types: [opened, synchronize, reopened, closed]
-
-concurrency:
-  group: acc-deploy
-  # A teardown waits for a running deploy instead of cancelling it.
-  cancel-in-progress: ${{ github.event.action != 'closed' }}
-
-jobs:
-  # build-push jobs tagging the images acc-${{ github.event.pull_request.head.sha }}
-
-  deploy-acc:
-    if: github.event.action != 'closed'
-    needs: [build-server, build-client, build-db]
-    uses: shelly-nas/shared-workflows/.github/workflows/deploy-acceptance.yml@main
-    with:
-      registry: ${{ vars.REGISTRY_URL }}
-      deploy_directory: /volume1/docker/my-app-acc
-      image_tag: acc-${{ github.event.pull_request.head.sha }}
-    secrets:
-      registry_username: ${{ vars.REGISTRY_USERNAME }}
-      registry_password: ${{ secrets.REGISTRY_PASSWORD }}
-      env_file_content: |
-        DB_USER=${{ vars.DB_USER }}
-        DB_PASSWORD=${{ secrets.DB_PASSWORD }}
-```
-
-## `teardown-acceptance.yml`
-
-Removes the app's acc stack when the pull request on it is merged or closed,
-so acc does not use the NAS while nothing is under review. Call it from the
-acc workflow on `pull_request: closed`.
-
-| Input | Required | Default | Description |
-| ----- | -------- | ------- | ----------- |
-| `acc_directory` | yes | | Acc directory on the NAS. **Must end in `-acc`**; anything else is refused |
-| `commit` | yes | | Head commit of the closed pull request |
-| `runner` | no | `shelly` | Runner label |
-| `prune_images` | no | `true` | Run the [cleanup](#cleanup) after the teardown |
-| `prune_age` | no | *(empty)* | Only prune images older than this. Empty prunes every unused image |
-
-Acc is only torn down while it **still runs `commit`**: the running containers'
-`acc-<commit>` image tag is compared with it. If another pull request or a
-branch put there by hand has been deployed since, that one is under review and
-acc stays. With no acc containers there is nothing to do. Otherwise the acc
-containers, networks, compose volumes and the whole `acc_directory` are
-removed, followed by the cleanup. The next acc deploy recreates everything.
-
-Add it to the acc workflow next to the deploy (see the example above for the
-`closed` trigger and the concurrency):
-
-```yaml
-  teardown-acc:
-    if: >-
-      github.event.action == 'closed' &&
-      github.event.pull_request.head.repo.full_name == github.repository
-    uses: shelly-nas/shared-workflows/.github/workflows/teardown-acceptance.yml@main
-    with:
-      acc_directory: /volume1/docker/my-app-acc
-      commit: ${{ github.event.pull_request.head.sha }}
-```
+so `GET /api/health` reports the version (or, before the first release, the commit).
 
 ## `ci-node-postgres.yml`
 
@@ -405,9 +281,8 @@ skill in the app for now.
 
 ## Cleanup
 
-`deploy-production.yml` and `deploy-acceptance.yml` end with the same step (unless `prune_images`
-is `false`), and it also runs after a failed deploy. `teardown-acceptance.yml`
-runs it after a teardown:
+`deploy-production.yml` ends with this step (unless `prune_images` is `false`), and it
+also runs after a failed deploy:
 
 ```bash
 docker image prune -af                       # images no container uses
@@ -421,10 +296,8 @@ docker builder prune -f                      # dangling build cache
   registry, which is also how a rollback works.
 - Only **anonymous** volumes are removed, recognised by their 64-character hex
   name. Named volumes are never pruned, even of stopped stacks and on Docker
-  versions where `docker volume prune` would remove them. Acc's own named
-  volumes are removed only by an acc teardown.
-- Production databases live in external volumes (see below) and acc databases
-  in a bind mount (`./data/postgres` in the acc directory); no prune touches either.
+  versions where `docker volume prune` would remove them.
+- Production databases live in external volumes (see below); no prune touches them.
 
 ## Persistent data
 
@@ -449,8 +322,6 @@ and passed to the deploy as `persistent_volumes: my-app-db-data`.
   on only reuses it. Every later deploy, a push to `main` included, starts the
   new containers on the same volume.
 - Compose does not own an external volume, so `docker compose down -v` leaves
-  it alone; so do the cleanup and the acc teardown (they only remove anonymous
-  volumes and volumes labelled with the acc project).
+  it alone; so does the cleanup (it only removes anonymous volumes).
 - The name is fixed, so it does not depend on the directory or compose project
   name. Removing it is always a deliberate `docker volume rm my-app-db-data`.
-- Acc does not use one: its database is rebuilt on every deploy.
